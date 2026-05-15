@@ -1,0 +1,12 @@
+model_provider = "custom"
+model = "deepseek-v4-pro"
+disable_response_storage = true
+model_context_window = 1000000
+model_auto_compact_token_limit = 900000
+model_reasoning_effort = "xhigh"
+
+[model_providers.custom]
+name = "DeepSeek V4 Pro Bridge"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:17890/v1"
