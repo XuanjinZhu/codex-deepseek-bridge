@@ -78,6 +78,18 @@ base_url = "http://127.0.0.1:17890/v1"
 .\uninstall-deepseek-codex-bridge-startup-task.ps1
 ```
 
+## 超时与流式连接
+
+桥接器默认只对非流式请求设置 120 秒超时。流式请求不再设置固定总时长超时，并会定期发送 SSE heartbeat，避免长时间思考或工具参数生成时 Codex 误判连接中断。
+
+可选环境变量：
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `DEEPSEEK_REQUEST_TIMEOUT_MS` | `120000` | 非流式请求超时，设为 `0` 可关闭 |
+| `DEEPSEEK_STREAM_CONNECT_TIMEOUT_MS` | `120000` | 流式请求等待上游响应头的超时，响应头到达后不再限制总时长 |
+| `DEEPSEEK_STREAM_HEARTBEAT_MS` | `15000` | 流式 SSE heartbeat 间隔，设为 `0` 可关闭 |
+
 ## 运行测试
 
 ```powershell

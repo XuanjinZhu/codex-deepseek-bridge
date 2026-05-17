@@ -8,6 +8,9 @@ const DEFAULT_UPSTREAM_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MODEL = "deepseek-v4-pro";
 const DEFAULT_PORT = 17890;
 const DEFAULT_STATE_LIMIT = 2000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 120000;
+const DEFAULT_STREAM_CONNECT_TIMEOUT_MS = 120000;
+const DEFAULT_STREAM_HEARTBEAT_MS = 15000;
 
 const GENERIC_OBJECT_SCHEMA = {
   type: "object",
@@ -167,6 +170,30 @@ function normalizeDescription(description, fallback) {
   return typeof description === "string" && description.trim()
     ? description.trim()
     : fallback;
+}
+
+function normalizeDurationMs(value, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) {
+    return fallback;
+  }
+  return Math.floor(number);
+}
+
+function createTimeoutSignal(timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return { signal: undefined, clear() {} };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  timeout.unref?.();
+  return {
+    signal: controller.signal,
+    clear() {
+      clearTimeout(timeout);
+    },
+  };
 }
 
 function makeUniqueToolName(baseName, usedNames) {
@@ -1153,6 +1180,21 @@ function emitSse(res, event) {
   res.write(sseEvent(event));
 }
 
+function startSseHeartbeat(res, intervalMs) {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return () => {};
+  }
+
+  const timer = setInterval(() => {
+    if (res.destroyed || res.writableEnded) {
+      return;
+    }
+    res.write(`: keep-alive ${Date.now()}\n\n`);
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 function createOutputTextContent(text) {
   return [
     {
@@ -1408,6 +1450,7 @@ async function streamUpstreamResponseToResponses(
   bridgeState,
   requestedModel,
   req,
+  heartbeatMs = DEFAULT_STREAM_HEARTBEAT_MS,
 ) {
   const responseId = `resp_${randomUUID()}`;
   const messageItemId = `msg_${randomUUID()}`;
@@ -1427,6 +1470,9 @@ async function streamUpstreamResponseToResponses(
     "Cache-Control": "no-store",
     Connection: "keep-alive",
   });
+  res.flushHeaders?.();
+
+  const stopHeartbeat = startSseHeartbeat(res, heartbeatMs);
 
   const emitCompleted = () => {
     if (completedSent) {
@@ -1594,6 +1640,7 @@ async function streamUpstreamResponseToResponses(
       );
     }
   } finally {
+    stopHeartbeat();
     cleanupReqListeners();
   }
 }
@@ -1655,6 +1702,18 @@ export function createBridgeServer(config = {}) {
     config.upstreamBaseUrl || process.env.DEEPSEEK_BASE_URL || DEFAULT_UPSTREAM_BASE_URL,
   );
   const defaultModel = config.defaultModel || process.env.DEEPSEEK_MODEL || DEFAULT_MODEL;
+  const requestTimeoutMs = normalizeDurationMs(
+    config.requestTimeoutMs ?? process.env.DEEPSEEK_REQUEST_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+  const streamConnectTimeoutMs = normalizeDurationMs(
+    config.streamConnectTimeoutMs ?? process.env.DEEPSEEK_STREAM_CONNECT_TIMEOUT_MS,
+    DEFAULT_STREAM_CONNECT_TIMEOUT_MS,
+  );
+  const streamHeartbeatMs = normalizeDurationMs(
+    config.streamHeartbeatMs ?? process.env.DEEPSEEK_STREAM_HEARTBEAT_MS,
+    DEFAULT_STREAM_HEARTBEAT_MS,
+  );
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -1699,43 +1758,55 @@ export function createBridgeServer(config = {}) {
             }
           : request;
 
-        const upstreamResponse = await fetch(
-          new URL("/chat/completions", upstreamBaseUrl),
-          {
-            method: "POST",
-            headers: buildUpstreamHeaders(req),
-            body: JSON.stringify(upstreamRequest),
-            signal: AbortSignal.timeout(120000),
-          },
+        const timeoutSignal = createTimeoutSignal(
+          wantsStream ? streamConnectTimeoutMs : requestTimeoutMs,
         );
 
-        if (!upstreamResponse.ok) {
-          jsonResponse(res, upstreamResponse.status, await parseUpstreamError(upstreamResponse));
-          return;
-        }
+        try {
+          const upstreamResponse = await fetch(
+            new URL("/chat/completions", upstreamBaseUrl),
+            {
+              method: "POST",
+              headers: buildUpstreamHeaders(req),
+              body: JSON.stringify(upstreamRequest),
+              ...(timeoutSignal.signal ? { signal: timeoutSignal.signal } : {}),
+            },
+          );
+          if (wantsStream) {
+            timeoutSignal.clear();
+          }
 
-        if (wantsStream) {
-          await streamUpstreamResponseToResponses(
-            res,
-            upstreamResponse,
+          if (!upstreamResponse.ok) {
+            jsonResponse(res, upstreamResponse.status, await parseUpstreamError(upstreamResponse));
+            return;
+          }
+
+          if (wantsStream) {
+            await streamUpstreamResponseToResponses(
+              res,
+              upstreamResponse,
+              toolRegistry,
+              state,
+              request.model,
+              req,
+              streamHeartbeatMs,
+            );
+            return;
+          }
+
+          const chatResponse = await upstreamResponse.json();
+          const translated = translateChatResponseToResponses(
+            chatResponse,
             toolRegistry,
             state,
             request.model,
-            req,
           );
+
+          jsonResponse(res, 200, translated);
           return;
+        } finally {
+          timeoutSignal.clear();
         }
-
-        const chatResponse = await upstreamResponse.json();
-        const translated = translateChatResponseToResponses(
-          chatResponse,
-          toolRegistry,
-          state,
-          request.model,
-        );
-
-        jsonResponse(res, 200, translated);
-        return;
       }
 
       jsonResponse(res, 404, {
@@ -1761,6 +1832,9 @@ export function createBridgeServer(config = {}) {
     state,
     upstreamBaseUrl,
     defaultModel,
+    requestTimeoutMs,
+    streamConnectTimeoutMs,
+    streamHeartbeatMs,
     async listen(port = Number(process.env.DEEPSEEK_BRIDGE_PORT || process.env.PORT || DEFAULT_PORT)) {
       await new Promise((resolve, reject) => {
         server.once("error", reject);

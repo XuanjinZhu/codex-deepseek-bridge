@@ -61,6 +61,10 @@ function writeSseResponse(res, events) {
   res.end();
 }
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 test("normalizeUpstreamBaseUrl strips /v1", () => {
   assert.equal(
     normalizeUpstreamBaseUrl("https://api.deepseek.com/v1"),
@@ -580,6 +584,91 @@ test("bridge streams output_text deltas from DeepSeek SSE", async () => {
   assert.match(text, /"delta":"lo"/);
   assert.match(text, /"text":"Hello"/);
   assert.match(text, /"total_tokens":15/);
+
+  await bridge.close();
+  await upstream.close();
+});
+
+test("bridge keeps delayed streams alive past the non-stream timeout", async () => {
+  const upstream = startJsonServer(async (req, res, json) => {
+    if (req.url === "/chat/completions") {
+      assert.equal(json.stream, true);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.flushHeaders?.();
+
+      await delay(70);
+      res.write(
+        `data: ${JSON.stringify({
+          id: "chatcmpl_delayed_stream",
+          object: "chat.completion.chunk",
+          created: 999,
+          model: "deepseek-v4-pro",
+          choices: [
+            {
+              index: 0,
+              delta: { role: "assistant", content: "Delayed" },
+              finish_reason: null,
+            },
+          ],
+          usage: null,
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: "chatcmpl_delayed_stream",
+          object: "chat.completion.chunk",
+          created: 999,
+          model: "deepseek-v4-pro",
+          choices: [
+            {
+              index: 0,
+              delta: {},
+              finish_reason: "stop",
+            },
+          ],
+          usage: null,
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+
+    if (req.url === "/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [] }));
+    }
+  });
+
+  const upstreamUrl = await upstream.listen();
+  const bridge = createBridgeServer({
+    upstreamBaseUrl: upstreamUrl,
+    requestTimeoutMs: 20,
+    streamConnectTimeoutMs: 20,
+    streamHeartbeatMs: 10,
+  });
+  const address = await bridge.listen(0);
+  const baseUrl = `http://${address.address}:${address.port}`;
+
+  const response = await fetch(`${baseUrl}/v1/responses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer test-key",
+    },
+    body: JSON.stringify({
+      model: "deepseek-v4-pro",
+      stream: true,
+      input: "take your time",
+    }),
+  });
+
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  assert.match(text, /^: keep-alive \d+/m);
+  assert.match(text, /"text":"Delayed"/);
+  assert.match(text, /event: response\.completed/);
+  assert.doesNotMatch(text, /response\.failed/);
 
   await bridge.close();
   await upstream.close();

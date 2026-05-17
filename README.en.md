@@ -42,6 +42,18 @@ base_url = "http://127.0.0.1:17890/v1"
 | low / medium / high | high |
 | xhigh | max |
 
+## Timeout and Streaming
+
+The bridge keeps the 120-second timeout for non-streaming requests only. Streaming requests no longer use a fixed total-duration timeout, and the bridge sends periodic SSE heartbeats so Codex does not treat long thinking or tool argument generation as a disconnected stream.
+
+Optional environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DEEPSEEK_REQUEST_TIMEOUT_MS` | `120000` | Non-streaming request timeout. Set to `0` to disable. |
+| `DEEPSEEK_STREAM_CONNECT_TIMEOUT_MS` | `120000` | Timeout for waiting on streaming upstream response headers. It does not limit total stream duration after headers arrive. |
+| `DEEPSEEK_STREAM_HEARTBEAT_MS` | `15000` | Streaming SSE heartbeat interval. Set to `0` to disable. |
+
 ## License
 
 [MIT](./LICENSE)
